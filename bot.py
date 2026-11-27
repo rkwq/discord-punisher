@@ -14,6 +14,7 @@ COGS = (
     "cogs.music",
     "cogs.welcome",
     "cogs.role_request",
+    "cogs.roster",
 )
 
 
