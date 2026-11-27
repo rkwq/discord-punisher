@@ -280,7 +280,8 @@ label {
 }
 
 input,
-textarea {
+textarea,
+select {
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -303,7 +304,8 @@ textarea::placeholder {
 }
 
 input:focus,
-textarea:focus {
+textarea:focus,
+select:focus {
   outline: none;
   border-color: var(--crimson-bright);
   background: var(--surface-2);
@@ -417,6 +419,69 @@ input[type="color"] {
 }
 
 .remove-field:hover {
+  background: rgba(200, 30, 58, 0.22);
+}
+
+/* ---------------- Event slots ---------------- */
+
+.panel-note {
+  max-width: 760px;
+  margin: -8px 0 24px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.event-row {
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--crimson-dim);
+  border-radius: 6px;
+  padding: 18px 18px 6px;
+  margin-bottom: 12px;
+  background: var(--surface);
+}
+
+.slot-head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.slot-name {
+  flex: 1;
+  margin: 0;
+}
+
+.slot-enabled {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--muted);
+  text-transform: none;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.slot-enabled input {
+  width: auto;
+}
+
+.remove-event {
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(200, 30, 58, 0.12);
+  color: #ff9aa8;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid rgba(200, 30, 58, 0.3);
+}
+
+.remove-event:hover {
   background: rgba(200, 30, 58, 0.22);
 }
 

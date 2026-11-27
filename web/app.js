@@ -57,7 +57,79 @@ function escapeHtml(text) {
     .replaceAll('"', "&quot;");
 }
 
+function normalizeConfig(config) {
+  if (!config.welcome) config.welcome = {};
+  if (!config.role_request) config.role_request = {};
+  if (!config.events) config.events = {enabled: true, slots: []};
+  if (!Array.isArray(config.events.slots)) config.events.slots = [];
+  if (!Array.isArray(config.role_request.fields)) config.role_request.fields = [];
+  return config;
+}
+
+function scheduleLabel(slot) {
+  const type = slot.schedule_type || "off";
+  if (type === "daily") return `Daily ${escapeHtml(slot.time || "18:00")} GMT+1`;
+  if (type === "hourly") return `Hourly at :${String(Number(slot.minute) || 0).padStart(2, "0")} GMT+1`;
+  return "Manual (/roster create)";
+}
+
+function renderEventSlots(slots) {
+  const container = $("eventSlots");
+  container.innerHTML = "";
+
+  slots.slice(0, 5).forEach((slot, index) => {
+    const type = slot.schedule_type || "off";
+    const row = document.createElement("div");
+    row.className = "event-row";
+    row.innerHTML = `
+      <div class="slot-head">
+        <label class="slot-name">Name<input data-event="name" value="${escapeHtml(slot.name || "")}" maxlength="40"></label>
+        <label class="slot-enabled"><input data-event="enabled" type="checkbox" ${slot.enabled ? "checked" : ""}> Enabled</label>
+        <button type="button" class="remove-event">Remove</button>
+      </div>
+      <div class="grid two">
+        <label>Schedule
+          <select data-event="schedule_type">
+            <option value="off" ${type === "off" ? "selected" : ""}>Manual only</option>
+            <option value="daily" ${type === "daily" ? "selected" : ""}>Daily at time</option>
+            <option value="hourly" ${type === "hourly" ? "selected" : ""}>Hourly at minute</option>
+          </select>
+        </label>
+        <label>Daily time (GMT+1)<input data-event="time" type="time" value="${escapeHtml(slot.time || "18:00")}"></label>
+        <label>Hourly minute<input data-event="minute" type="number" min="0" max="59" value="${Number(slot.minute) || 0}"></label>
+        <label>Sign-up minutes<input data-event="minutes" type="number" min="1" max="10080" value="${Number(slot.minutes) || 60}"></label>
+        <label>Post channel ID<input data-event="channel_id" placeholder="123456789012345678" value="${escapeHtml(slot.channel_id || "")}"></label>
+        <label>Voice channel ID<input data-event="voice_channel_id" placeholder="123456789012345678" value="${escapeHtml(slot.voice_channel_id || "")}"></label>
+        <label>Event signup role ID<input data-event="role_id" placeholder="Role given on signup" value="${escapeHtml(slot.role_id || "")}"></label>
+        <label>Max players (0 = unlimited)<input data-event="max_players" type="number" min="0" max="100" value="${Number(slot.max_players) || 0}"></label>
+      </div>
+      <label>Title<input data-event="title" value="${escapeHtml(slot.title || "")}" maxlength="100"></label>
+      <label>Description<textarea data-event="description" rows="2" maxlength="1000">${escapeHtml(slot.description || "")}</textarea></label>
+    `;
+
+    row.querySelector(".remove-event").addEventListener("click", () => {
+      state.config.events.slots.splice(index, 1);
+      renderEventSlots(state.config.events.slots);
+      updatePreview();
+    });
+
+    row.querySelectorAll("[data-event]").forEach((input) => {
+      const eventName = input.tagName === "SELECT" || input.type === "checkbox" ? "change" : "input";
+      input.addEventListener(eventName, () => {
+        const key = input.dataset.event;
+        let value = input.type === "checkbox" ? input.checked : input.value;
+        if (input.type === "number") value = Number(value);
+        state.config.events.slots[index][key] = value;
+        updatePreview();
+      });
+    });
+
+    container.appendChild(row);
+  });
+}
+
 function populate(config) {
+  normalizeConfig(config);
   $("welcomeEnabled").checked = !!config.welcome.enabled;
   setValue("welcomeChannel", config.welcome.channel_id);
   setValue("welcomeTitle", config.welcome.title);
@@ -82,6 +154,9 @@ function populate(config) {
   setValue("formWarning", config.role_request.form_warning);
 
   renderFields(config.role_request.fields || []);
+
+  $("eventsEnabled").checked = config.events.enabled !== false;
+  renderEventSlots(config.events.slots || []);
   updatePreview();
 }
 
@@ -118,6 +193,10 @@ function collect() {
       form_title: getValue("formTitle"),
       form_warning: getValue("formWarning"),
       fields,
+    },
+    events: {
+      enabled: $("eventsEnabled").checked,
+      slots: (state.config.events?.slots || []).slice(0, 5),
     },
   };
 }
@@ -166,6 +245,26 @@ function updatePreview() {
     </div>
     <span class="preview-button">${escapeHtml(config.role_request.button_emoji || "")} ${escapeHtml(config.role_request.button_label || "Submit Request")}</span>
   `;
+
+  const scheduled = config.events.slots.filter((slot) => slot.enabled && slot.schedule_type !== "off");
+  const eventLines = scheduled.length
+    ? scheduled.map((slot) => `
+        <div class="preview-field">
+          <span class="field-dot"></span>
+          <span><strong>${escapeHtml(slot.name || "Event")}</strong> — ${scheduleLabel(slot)}
+            <br><span class="muted">${slot.channel_id ? `channel ${escapeHtml(slot.channel_id)}` : "no channel"} · ${slot.role_id ? `role ${escapeHtml(slot.role_id)}` : "no role"}</span>
+          </span>
+        </div>
+      `).join("")
+    : '<p class="muted">No scheduled events configured.</p>';
+  $("eventsPreview").style.setProperty("--embed-color", config.events.enabled ? "#c81e3a" : "#6c6670");
+  $("eventsPreview").innerHTML = `
+    ${messageHead("Punisher Manager")}
+    <div class="discord-embed">
+      <h3>Event Schedule${config.events.enabled ? "" : " (disabled)"}</h3>
+      <div class="preview-fields">${eventLines}</div>
+    </div>
+  `;
 }
 
 async function loadConfig() {
@@ -189,7 +288,7 @@ async function saveConfig() {
   const result = await response.json();
   state.config = result.config;
   populate(state.config);
-  setStatus("Saved. Restart the bot or repost the panel if needed.");
+  setStatus("Saved. Events update automatically; repost the role panel if needed.");
 }
 
 document.querySelectorAll(".tab").forEach((button) => {
@@ -214,6 +313,33 @@ $("addField").addEventListener("click", () => {
   }
   fields.push({label: "New Field", placeholder: "Enter a value", required: true});
   renderFields(fields);
+  updatePreview();
+});
+
+$("eventsEnabled").addEventListener("change", updatePreview);
+
+$("addEvent").addEventListener("click", () => {
+  const slots = state.config.events.slots;
+  if (slots.length >= 5) {
+    setStatus("Up to 5 events can be configured.");
+    return;
+  }
+  const index = slots.length + 1;
+  slots.push({
+    enabled: true,
+    name: `Event ${index}`,
+    title: `Event ${index}`,
+    description: "",
+    schedule_type: "daily",
+    time: "18:00",
+    minute: 0,
+    channel_id: "",
+    voice_channel_id: "",
+    role_id: "",
+    minutes: 60,
+    max_players: 0,
+  });
+  renderEventSlots(slots);
   updatePreview();
 });
 

@@ -7,8 +7,11 @@ A clean Python Discord bot with moderation and basic music support. It is intent
 - Slash commands
 - Prefix commands with `!`
 - Moderation: purge, timeout, untimeout, kick, ban, unban
-- Music: join, play, pause, resume, skip, stop, queue, leave
-- Web dashboard for configuring welcome messages and role requests
+- Music: join, play, pause, resume, skip, stop, queue, leave (plus Spotify links/searches)
+- Event rosters with Join/Leave buttons, timed close, DMs, and a live voice check
+- Events can be scheduled from the dashboard (daily at a time or hourly at a minute, GMT+1)
+- Per-event signup role: granted on Join, pinged when sign-ups close, cleared when the next roster posts
+- Web dashboard for configuring welcome messages, role requests, and events
 - Welcome messages with configurable channel, text, image, thumbnail, and color
 - Role request panel with a configurable button and Discord modal form
 - Basic utility commands: ping and about
@@ -81,6 +84,9 @@ You can configure:
 - Role to ping when a request is submitted
 - Role being requested
 - Role request panel text, image, thumbnail, button label, and form fields
+- Up to 5 events: title, description, schedule (off/daily/hourly), post channel, voice channel, signup role, signup window, and max players
+
+Event schedules use fixed GMT+1. `/roster create` still works; it posts to the configured event channel (or the current channel if none is configured) and accepts an optional `event` name/number. Scheduled posts grant the event role access to the configured voice channel, so the bot needs Manage Roles and the role must sit below the bot's highest role.
 
 Discord IDs should be raw IDs like `123456789012345678`. To copy IDs, enable Developer Mode in Discord, then right-click a channel or role and choose `Copy ID`.
 
@@ -110,6 +116,7 @@ cogs/
   moderation.py
   music.py
   role_request.py
+  roster.py
   welcome.py
 web/
   index.html
@@ -119,4 +126,5 @@ dashboard.py
 bot_config.py
 data/
   config.json
+  event_state.json  (created when a scheduled event first posts)
 ```

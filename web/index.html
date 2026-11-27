@@ -22,7 +22,8 @@
         <nav>
           <button class="tab active" data-tab="welcome"><span class="tab-index">01</span>Welcome</button>
           <button class="tab" data-tab="role"><span class="tab-index">02</span>Role Request</button>
-          <button class="tab" data-tab="preview"><span class="tab-index">03</span>Preview</button>
+          <button class="tab" data-tab="events"><span class="tab-index">03</span>Events</button>
+          <button class="tab" data-tab="preview"><span class="tab-index">04</span>Preview</button>
         </nav>
         <button id="saveBtn" class="save">Save Config</button>
         <p id="status" class="status">Loading settings…</p>
@@ -82,6 +83,26 @@
             <div id="fields"></div>
           </section>
 
+          <section id="events" class="panel">
+            <div class="panel-head">
+              <h2>Events</h2>
+              <label class="switch">
+                <input type="checkbox" id="eventsEnabled">
+                <span></span>
+              </label>
+            </div>
+            <p class="panel-note">
+              Schedules run in GMT+1. Each event has its own signup role: it is granted on Join,
+              pinged when sign-ups close, and cleared from old members when the next roster posts.
+              Set that role's permissions on the event voice channel yourself if you want it to control access.
+            </p>
+            <div class="field-head">
+              <h3>Event Slots</h3>
+              <button type="button" id="addEvent">Add Event</button>
+            </div>
+            <div id="eventSlots"></div>
+          </section>
+
           <section id="preview" class="panel">
             <div class="panel-head">
               <h2>Preview</h2>
@@ -89,6 +110,7 @@
             <div class="preview-grid">
               <article class="discord-card" id="welcomePreview"></article>
               <article class="discord-card" id="rolePreview"></article>
+              <article class="discord-card" id="eventsPreview"></article>
             </div>
           </section>
         </form>

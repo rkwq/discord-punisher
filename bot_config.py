@@ -6,6 +6,24 @@ from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "data" / "config.json"
+EVENT_STATE_PATH = BASE_DIR / "data" / "event_state.json"
+
+
+def _default_event_slot(index: int) -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "name": f"Event {index}",
+        "title": f"Event {index}",
+        "description": "",
+        "schedule_type": "off",
+        "time": "18:00",
+        "minute": 0,
+        "channel_id": "",
+        "voice_channel_id": "",
+        "role_id": "",
+        "minutes": 60,
+        "max_players": 0,
+    }
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -40,6 +58,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
             {"label": "Rank in Family", "placeholder": "Enter your desired rank", "required": True},
             {"label": "Forum Account Link", "placeholder": "Enter your forum account link", "required": True},
         ],
+    },
+    "events": {
+        "enabled": True,
+        "slots": [_default_event_slot(index) for index in range(1, 6)],
     },
 }
 
@@ -100,4 +122,22 @@ def render_template(text: str, **values: Any) -> str:
     for key, value in values.items():
         rendered = rendered.replace("{" + key + "}", str(value))
     return rendered
+
+
+def load_event_state() -> dict[str, Any]:
+    if not EVENT_STATE_PATH.exists():
+        return {}
+    try:
+        with EVENT_STATE_PATH.open("r", encoding="utf-8") as file:
+            state = json.load(file)
+        return state if isinstance(state, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_event_state(state: dict[str, Any]) -> None:
+    EVENT_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with EVENT_STATE_PATH.open("w", encoding="utf-8") as file:
+        json.dump(state, file, indent=2)
+        file.write("\n")
 

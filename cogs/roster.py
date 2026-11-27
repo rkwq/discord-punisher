@@ -5,32 +5,70 @@ What it does:
   /roster create  -> posts a sign-up message with Join / Leave buttons (optionally pings a role)
   When the timer ends (or /roster close is used):
      - buttons are disabled
-     - every signed-up player is pinged in the channel AND sent a DM
+     - the event role is pinged in the channel (or players directly if no role is set)
+       and every signed-up player is sent a DM
      - a live "voice check" message shows ✅ (in the voice channel) / ❌ (not in it)
        and updates automatically while people join/leave the voice channel
   /roster end     -> stops the live voice check (or cancels a roster that is still open)
   /roster add / remove -> staff can fix the list by hand
+  /roster create also honors the event channel configured in the dashboard.
+
+Events tab:
+  Up to 5 event slots can be configured in the website dashboard. Each slot
+  has its own daily (HH:MM) or hourly (:MM) schedule in GMT+1, target channel,
+  voice channel, and signup role. Scheduled posts clear the previous holders
+  of that event's role, grant the role on Join, ping it when sign-ups close,
+  and DM players as before.
 
 Notes:
   - Commands are visible to members with "Manage Messages" by default.
     Server admins can change this in Server Settings -> Integrations.
   - Rosters live in memory: if the bot restarts, active rosters are lost.
+    Scheduled post timestamps are persisted in data/event_state.json so a
+    restart in the same minute does not duplicate a post.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from bot_config import load_bot_config, load_event_state, parse_discord_id, save_event_state
+
 # How long (minutes) the live ✅/❌ voice check keeps updating after sign-ups close
 TRACK_MINUTES = 120
 # Delay between DMs so Discord doesn't rate-limit the bot
 DM_DELAY_SECONDS = 0.5
+# Schedules are fixed GMT+1, regardless of daylight saving
+GMT_PLUS_1 = timezone(timedelta(hours=1))
+EVENT_CHECK_INTERVAL = 30
+MAX_EVENT_SLOTS = 5
+
+
+def _parse_hhmm(value: Any) -> Optional[tuple[int, int]]:
+    try:
+        hour_text, minute_text = str(value).split(":", 1)
+        hour, minute = int(hour_text), int(minute_text)
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _parse_int(value: Any, default: int, minimum: int, maximum: int) -> int:
+    try:
+        number = int(value)
+    except (ValueError, TypeError):
+        return default
+    return max(minimum, min(maximum, number))
 
 
 class RosterEvent:
@@ -45,6 +83,9 @@ class RosterEvent:
         voice_channel_id: int,
         close_at: int,
         max_players: Optional[int],
+        role_id: Optional[int] = None,
+        slot_index: Optional[int] = None,
+        slot_name: Optional[str] = None,
     ):
         self.guild_id = guild_id
         self.channel_id = channel_id
@@ -54,6 +95,9 @@ class RosterEvent:
         self.voice_channel_id = voice_channel_id
         self.close_at = close_at
         self.max_players = max_players
+        self.role_id = role_id
+        self.slot_index = slot_index
+        self.slot_name = slot_name
 
         self.players: list[int] = []  # user IDs, in sign-up order
         self.state = "open"  # open -> closed -> ended
@@ -161,9 +205,17 @@ class SignupView(discord.ui.View):
             return await interaction.response.send_message("😕 The roster is full.", ephemeral=True)
 
         ev.players.append(uid)
+        role_error = ""
+        if ev.role_id and isinstance(interaction.user, discord.Member) and interaction.guild:
+            role = interaction.guild.get_role(ev.role_id)
+            if role:
+                try:
+                    await interaction.user.add_roles(role, reason=f"Signed up for {ev.title}")
+                except discord.HTTPException:
+                    role_error = " (I could not assign the event role — check my permissions and role position.)"
         await interaction.response.edit_message(embed=signup_embed(ev))
         await interaction.followup.send(
-            f"✅ You're in **{ev.title}**! You'll be pinged when sign-ups close.",
+            f"✅ You're in **{ev.title}**! You'll be pinged when sign-ups close.{role_error}",
             ephemeral=True,
         )
 
@@ -177,6 +229,13 @@ class SignupView(discord.ui.View):
             return await interaction.response.send_message("You're not on the roster.", ephemeral=True)
 
         ev.players.remove(uid)
+        if ev.role_id and isinstance(interaction.user, discord.Member) and interaction.guild:
+            role = interaction.guild.get_role(ev.role_id)
+            if role:
+                try:
+                    await interaction.user.remove_roles(role, reason=f"Left {ev.title}")
+                except discord.HTTPException:
+                    pass
         await interaction.response.edit_message(embed=signup_embed(ev))
         await interaction.followup.send("You left the roster.", ephemeral=True)
 
@@ -194,17 +253,172 @@ class Roster(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.events: dict[int, RosterEvent] = {}  # keyed by sign-up message ID
+        self.scheduler_task: Optional[asyncio.Task] = None
+
+    async def cog_load(self):
+        self.scheduler_task = asyncio.create_task(self._event_scheduler())
 
     async def cog_unload(self):
         for ev in self.events.values():
             if ev.task:
                 ev.task.cancel()
+        if self.scheduler_task:
+            self.scheduler_task.cancel()
+
+    # ----- dashboard event helpers -----
+
+    def _event_config(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        raw = load_bot_config().get("events", {})
+        config = raw if isinstance(raw, dict) else {}
+        slots = config.get("slots", [])
+        if not isinstance(slots, list):
+            slots = []
+        return config, [slot for slot in slots[:MAX_EVENT_SLOTS] if isinstance(slot, dict)]
+
+    def _find_slot(
+        self, slots: list[dict[str, Any]], event: Optional[str]
+    ) -> tuple[Optional[int], Optional[dict[str, Any]]]:
+        if not slots:
+            return None, None
+        if not event:
+            for index, slot in enumerate(slots, start=1):
+                if slot.get("enabled") and parse_discord_id(slot.get("channel_id")):
+                    return index, slot
+            return None, None
+        text = str(event).strip().lower()
+        for index, slot in enumerate(slots, start=1):
+            if text in {str(slot.get("name", "")).lower(), str(index)}:
+                return index, slot
+        return None, None
+
+    @staticmethod
+    def _slot_due_key(slot: dict[str, Any], now: datetime) -> Optional[str]:
+        if not slot.get("enabled"):
+            return None
+        schedule_type = str(slot.get("schedule_type", "off")).lower()
+        if schedule_type == "daily":
+            parsed = _parse_hhmm(slot.get("time"))
+            if parsed and (now.hour, now.minute) == parsed:
+                return f"daily:{now.strftime('%Y-%m-%d')}"
+        elif schedule_type == "hourly":
+            minute = _parse_int(slot.get("minute"), 0, 0, 59)
+            if now.minute == minute:
+                return f"hourly:{now.strftime('%Y-%m-%dT%H')}"
+        return None
+
+    async def _clear_slot_role(self, guild: discord.Guild, role_id: int, slot_name: str) -> None:
+        """Clear the event role from everyone so the next roster can reassign it."""
+        role = guild.get_role(role_id)
+        if role is None:
+            return
+        for member in list(role.members):
+            try:
+                await member.remove_roles(role, reason=f"New {slot_name} roster posted")
+            except discord.HTTPException:
+                pass
+
+    @staticmethod
+    async def _grant_vc_access(guild: discord.Guild, voice_channel_id: int, role: Optional[discord.Role]) -> None:
+        if role is None:
+            return
+        channel = guild.get_channel(voice_channel_id)
+        if not isinstance(channel, discord.VoiceChannel):
+            return
+        try:
+            overwrite = channel.overwrites_for(role)
+            overwrite.view_channel = True
+            overwrite.connect = True
+            overwrite.speak = True
+            await channel.set_permissions(role, overwrite=overwrite)
+        except discord.HTTPException:
+            pass
+
+    async def _post_event(self, ev: RosterEvent, channel: discord.TextChannel, content: Optional[str] = None) -> None:
+        view = SignupView(self, ev)
+        ev.view = view
+        message = await channel.send(
+            content=content,
+            embed=signup_embed(ev),
+            view=view,
+            allowed_mentions=discord.AllowedMentions(everyone=True, roles=True, users=False),
+        )
+        ev.message_id = message.id
+        self.events[message.id] = ev
+        ev.task = asyncio.create_task(self._close_later(ev))
+
+    async def _post_scheduled_event(self, index: int, slot: dict[str, Any]) -> None:
+        channel_id = parse_discord_id(slot.get("channel_id"))
+        channel = self.bot.get_channel(channel_id) if channel_id else None
+        if not isinstance(channel, discord.TextChannel):
+            return
+
+        voice_channel_id = parse_discord_id(slot.get("voice_channel_id"))
+        if voice_channel_id is None:
+            return
+
+        guild = channel.guild
+        slot_name = str(slot.get("name") or f"Event {index}")
+        role_id = parse_discord_id(slot.get("role_id"))
+        role = guild.get_role(role_id) if role_id else None
+        if role:
+            await self._clear_slot_role(guild, role.id, slot_name)
+
+        minutes = _parse_int(slot.get("minutes"), 60, 1, 10080)
+        max_players = _parse_int(slot.get("max_players"), 0, 0, 100) or None
+        description = str(slot.get("description") or "").strip()[:1000] or None
+
+        ev = RosterEvent(
+            guild_id=guild.id,
+            channel_id=channel.id,
+            host_name="Scheduler",
+            title=str(slot.get("title") or slot_name)[:100],
+            description=description,
+            voice_channel_id=voice_channel_id,
+            close_at=int(time.time()) + minutes * 60,
+            max_players=max_players,
+            role_id=role.id if role else None,
+            slot_index=index,
+            slot_name=slot_name,
+        )
+        await self._grant_vc_access(guild, voice_channel_id, role)
+        await self._post_event(ev, channel)
+
+    async def _event_scheduler(self) -> None:
+        await self.bot.wait_until_ready()
+        state = load_event_state()
+        while not self.bot.is_closed():
+            try:
+                config, slots = self._event_config()
+                now = datetime.now(GMT_PLUS_1)
+                if not config.get("enabled", True):
+                    if state:
+                        state.clear()
+                        save_event_state(state)
+                else:
+                    for index, slot in enumerate(slots, start=1):
+                        key = self._slot_due_key(slot, now)
+                        marker = str(index)
+                        if key and state.get(marker) != key:
+                            state[marker] = key
+                            save_event_state(state)
+                            await self._post_scheduled_event(index, slot)
+                        elif not key and marker in state:
+                            state.pop(marker, None)
+                            save_event_state(state)
+            except Exception:
+                logging.exception("Event scheduler failed")
+            await asyncio.sleep(EVENT_CHECK_INTERVAL)
 
     # ----- helpers -----
 
     def _find(self, channel_id: int, states: tuple[str, ...]) -> Optional[RosterEvent]:
         """Most recent roster in this channel with one of the given states."""
         found = [e for e in self.events.values() if e.channel_id == channel_id and e.state in states]
+        return found[-1] if found else None
+
+    def _find_in_guild(self, guild_id: Optional[int], states: tuple[str, ...]) -> Optional[RosterEvent]:
+        """Fallback for rosters posted into a configured channel elsewhere."""
+        found = [e for e in self.events.values() if e.guild_id == guild_id and e.state in states]
         return found[-1] if found else None
 
     def _in_vc(self, ev: RosterEvent) -> set[int]:
@@ -299,14 +513,22 @@ class Roster(commands.Cog):
             self.events.pop(ev.message_id, None)
             return
 
-        # Ping everyone in the channel
-        chunks = chunk_mentions(ev.players)
-        await channel.send(
-            f"🔒 **Sign-ups for {ev.title} are closed!**\n{chunks[0]}\n👉 Join <#{ev.voice_channel_id}> now!",
-            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
-        )
-        for extra in chunks[1:]:
-            await channel.send(extra, allowed_mentions=discord.AllowedMentions(users=True))
+        # Ping the event role (fall back to mentioning players directly)
+        event_role = channel.guild.get_role(ev.role_id) if ev.role_id else None
+        if event_role:
+            await channel.send(
+                f"🔒 **Sign-ups for {ev.title} are closed!** {event_role.mention}\n"
+                f"👉 Join <#{ev.voice_channel_id}> now!",
+                allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
+            )
+        else:
+            chunks = chunk_mentions(ev.players)
+            await channel.send(
+                f"🔒 **Sign-ups for {ev.title} are closed!**\n{chunks[0]}\n👉 Join <#{ev.voice_channel_id}> now!",
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            )
+            for extra in chunks[1:]:
+                await channel.send(extra, allowed_mentions=discord.AllowedMentions(users=True))
 
         # DM everyone in the background
         asyncio.create_task(self._dm_players(ev, channel.guild))
@@ -365,6 +587,7 @@ class Roster(commands.Cog):
         description="Extra info about the event (optional)",
         max_players="Maximum number of players (optional)",
         ping="Role to ping when the roster is posted (optional)",
+        event="Event slot from the website (name or number; defaults to the first configured event)",
     )
     async def create(
         self,
@@ -375,34 +598,76 @@ class Roster(commands.Cog):
         description: Optional[app_commands.Range[str, 1, 1000]] = None,
         max_players: Optional[app_commands.Range[int, 1, 100]] = None,
         ping: Optional[discord.Role] = None,
+        event: Optional[str] = None,
     ):
+        _, slots = self._event_config()
+        _, slot = self._find_slot(slots, event)
+        guild = interaction.guild
+        target_channel = interaction.channel
+        event_role: Optional[discord.Role] = None
+        slot_index: Optional[int] = None
+        slot_name: Optional[str] = None
+
+        if slot and guild:
+            slot_index = slots.index(slot) + 1
+            slot_name = str(slot.get("name") or f"Event {slot_index}")
+            channel_id = parse_discord_id(slot.get("channel_id"))
+            configured_channel = guild.get_channel(channel_id) if channel_id else None
+            if isinstance(configured_channel, discord.TextChannel):
+                target_channel = configured_channel
+            role_id = parse_discord_id(slot.get("role_id"))
+            event_role = guild.get_role(role_id) if role_id else None
+            if event_role:
+                await self._clear_slot_role(guild, event_role.id, slot_name)
+        elif ping:
+            event_role = ping
+
         ev = RosterEvent(
             guild_id=interaction.guild_id,
-            channel_id=interaction.channel_id,
+            channel_id=target_channel.id,
             host_name=interaction.user.display_name,
             title=title,
             description=description,
             voice_channel_id=voice_channel.id,
             close_at=int(time.time()) + minutes * 60,
             max_players=max_players,
+            role_id=event_role.id if event_role else None,
+            slot_index=slot_index,
+            slot_name=slot_name,
         )
+        if guild and event_role:
+            await self._grant_vc_access(guild, voice_channel.id, event_role)
+
         view = SignupView(self, ev)
         ev.view = view
+        content = ping.mention if ping else None
+        allowed_mentions = discord.AllowedMentions(everyone=True, roles=True, users=False)
 
-        await interaction.response.send_message(
-            content=ping.mention if ping else None,
-            embed=signup_embed(ev),
-            view=view,
-            allowed_mentions=discord.AllowedMentions(everyone=True, roles=True, users=False),
-        )
-        msg = await interaction.original_response()
+        if target_channel.id == interaction.channel_id:
+            await interaction.response.send_message(
+                content=content,
+                embed=signup_embed(ev),
+                view=view,
+                allowed_mentions=allowed_mentions,
+            )
+            msg = await interaction.original_response()
+        else:
+            await interaction.response.defer(ephemeral=True)
+            msg = await target_channel.send(
+                content=content,
+                embed=signup_embed(ev),
+                view=view,
+                allowed_mentions=allowed_mentions,
+            )
+            await interaction.followup.send(f"Posted in {target_channel.mention}.", ephemeral=True)
+
         ev.message_id = msg.id
         self.events[msg.id] = ev
         ev.task = asyncio.create_task(self._close_later(ev))
 
     @roster.command(name="close", description="Close sign-ups now and notify players")
     async def close_cmd(self, interaction: discord.Interaction):
-        ev = self._find(interaction.channel_id, ("open",))
+        ev = self._find(interaction.channel_id, ("open",)) or self._find_in_guild(interaction.guild_id, ("open",))
         if ev is None:
             return await interaction.response.send_message("No open roster in this channel.", ephemeral=True)
         await interaction.response.send_message("🔒 Closing sign-ups…", ephemeral=True)
@@ -410,7 +675,7 @@ class Roster(commands.Cog):
 
     @roster.command(name="end", description="Stop the live voice check (or cancel an open roster)")
     async def end_cmd(self, interaction: discord.Interaction):
-        ev = self._find(interaction.channel_id, ("open", "closed"))
+        ev = self._find(interaction.channel_id, ("open", "closed")) or self._find_in_guild(interaction.guild_id, ("open", "closed"))
         if ev is None:
             return await interaction.response.send_message("No active roster in this channel.", ephemeral=True)
         was_open = ev.state == "open"
@@ -421,24 +686,38 @@ class Roster(commands.Cog):
 
     @roster.command(name="add", description="Add a member to the roster")
     async def add_cmd(self, interaction: discord.Interaction, member: discord.Member):
-        ev = self._find(interaction.channel_id, ("open", "closed"))
+        ev = self._find(interaction.channel_id, ("open", "closed")) or self._find_in_guild(interaction.guild_id, ("open", "closed"))
         if ev is None:
             return await interaction.response.send_message("No active roster in this channel.", ephemeral=True)
         if member.id in ev.players:
             return await interaction.response.send_message(f"{member.mention} is already on the roster.", ephemeral=True)
         ev.players.append(member.id)
+        if ev.role_id:
+            role = interaction.guild.get_role(ev.role_id) if interaction.guild else None
+            if role:
+                try:
+                    await member.add_roles(role, reason=f"Added to {ev.title}")
+                except discord.HTTPException:
+                    pass
         await self._refresh_signup(ev)
         await self._refresh_status(ev)
         await interaction.response.send_message(f"Added {member.mention}.", ephemeral=True)
 
     @roster.command(name="remove", description="Remove a member from the roster")
     async def remove_cmd(self, interaction: discord.Interaction, member: discord.Member):
-        ev = self._find(interaction.channel_id, ("open", "closed"))
+        ev = self._find(interaction.channel_id, ("open", "closed")) or self._find_in_guild(interaction.guild_id, ("open", "closed"))
         if ev is None:
             return await interaction.response.send_message("No active roster in this channel.", ephemeral=True)
         if member.id not in ev.players:
             return await interaction.response.send_message(f"{member.mention} isn't on the roster.", ephemeral=True)
         ev.players.remove(member.id)
+        if ev.role_id:
+            role = interaction.guild.get_role(ev.role_id) if interaction.guild else None
+            if role:
+                try:
+                    await member.remove_roles(role, reason=f"Removed from {ev.title}")
+                except discord.HTTPException:
+                    pass
         await self._refresh_signup(ev)
         await self._refresh_status(ev)
         await interaction.response.send_message(f"Removed {member.mention}.", ephemeral=True)
